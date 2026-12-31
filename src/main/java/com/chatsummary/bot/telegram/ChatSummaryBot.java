@@ -58,10 +58,11 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
             // A basic group upgraded to a supergroup keeps living under a brand new id; the old
             // one is dead for good, so retrying it forever only burns Gemini quota.
             "upgraded to a supergroup");
+    private static final Set<String> PUBLIC_COMMANDS = Set.of(
+            "/yearsummary",
+            "/yearly");
     private static final Set<String> ADMIN_COMMANDS = Set.of(
             "/summary",
-            "/yearsummary",
-            "/yearly",
             "/setcron",
             "/sethour",
             "/settime",
@@ -214,8 +215,9 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
 
         if (message.hasDocument()) {
             var caption = message.getCaption();
-            if (caption != null && caption.trim().startsWith("/") && message.getFrom() != null) {
-                handleCommand(chatId, message.getFrom().getId(), caption.trim(), message.getDocument());
+            if (caption != null && caption.trim().startsWith("/")) {
+                var userId = message.getFrom() == null ? null : message.getFrom().getId();
+                handleCommand(chatId, userId, caption.trim(), message.getDocument());
             }
             return;
         }
@@ -226,12 +228,11 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
 
         var text = message.getText();
         if (text.startsWith("/")) {
-            if (message.getFrom() != null) {
-                var repliedDocument = message.getReplyToMessage() != null && message.getReplyToMessage().hasDocument()
-                        ? message.getReplyToMessage().getDocument()
-                        : null;
-                handleCommand(chatId, message.getFrom().getId(), text, repliedDocument);
-            }
+            var userId = message.getFrom() == null ? null : message.getFrom().getId();
+            var repliedDocument = message.getReplyToMessage() != null && message.getReplyToMessage().hasDocument()
+                    ? message.getReplyToMessage().getDocument()
+                    : null;
+            handleCommand(chatId, userId, text, repliedDocument);
         } else {
             var config = chatConfigService.getChatConfig(chatId);
             if (config.isEnabled()) {
@@ -304,19 +305,26 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
         return false;
     }
 
-    private boolean handleCommand(long chatId, long userId, String text, Document document) {
+    private boolean handleCommand(long chatId, Long userId, String text, Document document) {
         var command = commandOf(text);
+        if (PUBLIC_COMMANDS.contains(command)) {
+            switch (command) {
+                case "/yearsummary", "/yearly" -> handleYearSummaryCommand(chatId, text, document);
+                default -> throw new IllegalStateException("Public command is not handled: " + command);
+            }
+            return true;
+        }
+
         if (!ADMIN_COMMANDS.contains(command)) {
             return false;
         }
 
-        if (!requireAdmin(chatId, userId)) {
+        if (userId == null || !requireAdmin(chatId, userId)) {
             return true;
         }
 
         switch (command) {
             case "/summary" -> handleSummaryCommand(chatId);
-            case "/yearsummary", "/yearly" -> handleYearSummaryCommand(chatId, text, document);
 //            case "/sethour", "/settime" -> handleSetHourCommand(chatId, text);
 //            case "/setcron" -> handleSetCronCommand(chatId, text);
             case "/enable", "/disable" -> {

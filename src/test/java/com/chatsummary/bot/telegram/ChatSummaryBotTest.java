@@ -23,7 +23,6 @@ import org.telegram.telegrambots.meta.api.objects.Document;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.User;
 import org.telegram.telegrambots.meta.api.objects.chat.Chat;
-import org.telegram.telegrambots.meta.api.objects.chatmember.ChatMemberAdministrator;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 
@@ -176,12 +175,10 @@ class ChatSummaryBotTest {
     }
 
     @Test
-    void yearSummaryDocumentWithCaptionProcessesExportForGroupAdmin() throws Exception {
+    void yearSummaryDocumentWithCaptionWorksForAnyMemberWithoutAdminCheck() throws Exception {
         var telegramClient = mock(OkHttpTelegramClient.class);
         var yearService = mock(YearExportSummaryService.class);
         var adminNotifications = mock(AdminNotificationService.class);
-        var admin = new ChatMemberAdministrator();
-        when(telegramClient.execute(any(GetChatMember.class))).thenReturn(admin);
         when(yearService.parseYearArgument("/yearsummary 2026")).thenReturn(2026);
         when(yearService.validateDocument(-1001L, "result.json", 512L)).thenReturn(null);
         when(yearService.processingMessage(-1001L, 2026)).thenReturn("processing...");
@@ -216,6 +213,7 @@ class ChatSummaryBotTest {
 
         bot.consume(update);
 
+        verify(telegramClient, org.mockito.Mockito.never()).execute(any(GetChatMember.class));
         var sentCaptor = ArgumentCaptor.forClass(SendMessage.class);
         verify(telegramClient, org.mockito.Mockito.times(2)).execute(sentCaptor.capture());
         assertThat(sentCaptor.getAllValues().get(0).getText()).isEqualTo("processing...");
@@ -223,15 +221,14 @@ class ChatSummaryBotTest {
     }
 
     @Test
-    void yearSummaryReplyToDocumentWorksInOwnerPrivateChat() throws Exception {
+    void yearSummaryReplyToDocumentWorksInAnyPrivateChat() throws Exception {
         var telegramClient = mock(OkHttpTelegramClient.class);
         var yearService = mock(YearExportSummaryService.class);
         var adminNotifications = mock(AdminNotificationService.class);
-        when(adminNotifications.isAdminChat(999L)).thenReturn(true);
         when(yearService.parseYearArgument("/yearly")).thenReturn(null);
-        when(yearService.validateDocument(999L, "export.zip", 1024L)).thenReturn(null);
-        when(yearService.processingMessage(999L, null)).thenReturn("processing...");
-        when(yearService.generateFromExport(999L, "zip-1", "export.zip", 1024L, null))
+        when(yearService.validateDocument(555L, "export.zip", 1024L)).thenReturn(null);
+        when(yearService.processingMessage(555L, null)).thenReturn("processing...");
+        when(yearService.generateFromExport(555L, "zip-1", "export.zip", 1024L, null))
                 .thenReturn("🎆 <b>Итоги 2026 года</b>");
 
         var bot = new ChatSummaryBot(
@@ -255,8 +252,8 @@ class ChatSummaryBotTest {
         replied.setDocument(doc);
 
         var message = new Message();
-        message.setChat(new Chat(999L, "private"));
-        message.setFrom(new User(999L, "Owner", false));
+        message.setChat(new Chat(555L, "private"));
+        message.setFrom(new User(555L, "Bob", false));
         message.setText("/yearly");
         message.setReplyToMessage(replied);
 
@@ -265,7 +262,8 @@ class ChatSummaryBotTest {
 
         bot.consume(update);
 
-        verify(yearService).generateFromExport(999L, "zip-1", "export.zip", 1024L, null);
+        verify(telegramClient, org.mockito.Mockito.never()).execute(any(GetChatMember.class));
+        verify(yearService).generateFromExport(555L, "zip-1", "export.zip", 1024L, null);
     }
 
     @Test
