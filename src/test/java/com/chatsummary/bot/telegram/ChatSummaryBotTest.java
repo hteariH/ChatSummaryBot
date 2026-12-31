@@ -11,11 +11,19 @@ import com.chatsummary.bot.service.AdminNotificationService;
 import com.chatsummary.bot.service.ChatConfigService;
 import com.chatsummary.bot.service.GeminiSummaryService;
 import com.chatsummary.bot.service.MessageService;
+import com.chatsummary.bot.service.YearExportSummaryService;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient;
+import org.telegram.telegrambots.meta.api.methods.groupadministration.GetChatMember;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
+import org.telegram.telegrambots.meta.api.objects.Document;
+import org.telegram.telegrambots.meta.api.objects.Update;
+import org.telegram.telegrambots.meta.api.objects.User;
+import org.telegram.telegrambots.meta.api.objects.chat.Chat;
+import org.telegram.telegrambots.meta.api.objects.chatmember.ChatMemberAdministrator;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 
@@ -165,5 +173,182 @@ class ChatSummaryBotTest {
         assertThat(result).isNotNull();
         assertThat(result.firstMessageId()).isEqualTo(42);
         assertThat(result.lastMessageId()).isEqualTo(42);
+    }
+
+    @Test
+    void yearSummaryDocumentWithCaptionProcessesExportForGroupAdmin() throws Exception {
+        var telegramClient = mock(OkHttpTelegramClient.class);
+        var yearService = mock(YearExportSummaryService.class);
+        var adminNotifications = mock(AdminNotificationService.class);
+        var admin = new ChatMemberAdministrator();
+        when(telegramClient.execute(any(GetChatMember.class))).thenReturn(admin);
+        when(yearService.parseYearArgument("/yearsummary 2026")).thenReturn(2026);
+        when(yearService.validateDocument(-1001L, "result.json", 512L)).thenReturn(null);
+        when(yearService.processingMessage(-1001L, 2026)).thenReturn("processing...");
+        when(yearService.generateFromExport(-1001L, "file-42", "result.json", 512L, 2026))
+                .thenReturn("🎆 <b>2026 Year in Review</b>");
+
+        var bot = new ChatSummaryBot(
+                "token",
+                mock(MessageService.class),
+                mock(GeminiSummaryService.class),
+                mock(ChatConfigService.class),
+                adminNotifications,
+                mock(AdService.class),
+                yearService,
+                telegramClient,
+                Runnable::run
+        );
+
+        var doc = new Document();
+        doc.setFileId("file-42");
+        doc.setFileName("result.json");
+        doc.setFileSize(512L);
+
+        var message = new Message();
+        message.setChat(new Chat(-1001L, "supergroup"));
+        message.setFrom(new User(77L, "Alice", false));
+        message.setDocument(doc);
+        message.setCaption("/yearsummary 2026");
+
+        var update = new Update();
+        update.setMessage(message);
+
+        bot.consume(update);
+
+        var sentCaptor = ArgumentCaptor.forClass(SendMessage.class);
+        verify(telegramClient, org.mockito.Mockito.times(2)).execute(sentCaptor.capture());
+        assertThat(sentCaptor.getAllValues().get(0).getText()).isEqualTo("processing...");
+        assertThat(sentCaptor.getAllValues().get(1).getText()).isEqualTo("🎆 <b>2026 Year in Review</b>");
+    }
+
+    @Test
+    void yearSummaryReplyToDocumentWorksInOwnerPrivateChat() throws Exception {
+        var telegramClient = mock(OkHttpTelegramClient.class);
+        var yearService = mock(YearExportSummaryService.class);
+        var adminNotifications = mock(AdminNotificationService.class);
+        when(adminNotifications.isAdminChat(999L)).thenReturn(true);
+        when(yearService.parseYearArgument("/yearly")).thenReturn(null);
+        when(yearService.validateDocument(999L, "export.zip", 1024L)).thenReturn(null);
+        when(yearService.processingMessage(999L, null)).thenReturn("processing...");
+        when(yearService.generateFromExport(999L, "zip-1", "export.zip", 1024L, null))
+                .thenReturn("🎆 <b>Итоги 2026 года</b>");
+
+        var bot = new ChatSummaryBot(
+                "token",
+                mock(MessageService.class),
+                mock(GeminiSummaryService.class),
+                mock(ChatConfigService.class),
+                adminNotifications,
+                mock(AdService.class),
+                yearService,
+                telegramClient,
+                Runnable::run
+        );
+
+        var doc = new Document();
+        doc.setFileId("zip-1");
+        doc.setFileName("export.zip");
+        doc.setFileSize(1024L);
+
+        var replied = new Message();
+        replied.setDocument(doc);
+
+        var message = new Message();
+        message.setChat(new Chat(999L, "private"));
+        message.setFrom(new User(999L, "Owner", false));
+        message.setText("/yearly");
+        message.setReplyToMessage(replied);
+
+        var update = new Update();
+        update.setMessage(message);
+
+        bot.consume(update);
+
+        verify(yearService).generateFromExport(999L, "zip-1", "export.zip", 1024L, null);
+    }
+
+    @Test
+    void yearSummaryWithoutDocumentSendsUsageInstructions() throws Exception {
+        var telegramClient = mock(OkHttpTelegramClient.class);
+        var yearService = mock(YearExportSummaryService.class);
+        var adminNotifications = mock(AdminNotificationService.class);
+        when(adminNotifications.isAdminChat(999L)).thenReturn(true);
+        when(yearService.parseYearArgument("/yearsummary")).thenReturn(null);
+        when(yearService.usageInstructions(999L)).thenReturn("usage instructions");
+
+        var bot = new ChatSummaryBot(
+                "token",
+                mock(MessageService.class),
+                mock(GeminiSummaryService.class),
+                mock(ChatConfigService.class),
+                adminNotifications,
+                mock(AdService.class),
+                yearService,
+                telegramClient,
+                Runnable::run
+        );
+
+        var message = new Message();
+        message.setChat(new Chat(999L, "private"));
+        message.setFrom(new User(999L, "Owner", false));
+        message.setText("/yearsummary");
+
+        var update = new Update();
+        update.setMessage(message);
+
+        bot.consume(update);
+
+        var sentCaptor = ArgumentCaptor.forClass(SendMessage.class);
+        verify(telegramClient).execute(sentCaptor.capture());
+        assertThat(sentCaptor.getValue().getText()).isEqualTo("usage instructions");
+    }
+
+    @Test
+    void yearSummaryInvalidExportSendsParseErrorWithoutAdminAlert() throws Exception {
+        var telegramClient = mock(OkHttpTelegramClient.class);
+        var yearService = mock(YearExportSummaryService.class);
+        var adminNotifications = mock(AdminNotificationService.class);
+        when(adminNotifications.isAdminChat(999L)).thenReturn(true);
+        when(yearService.parseYearArgument("/yearsummary")).thenReturn(null);
+        when(yearService.validateDocument(999L, "bad.json", 10L)).thenReturn(null);
+        when(yearService.processingMessage(999L, null)).thenReturn("processing...");
+        when(yearService.generateFromExport(999L, "bad-1", "bad.json", 10L, null))
+                .thenThrow(new IllegalArgumentException("bad json"));
+        when(yearService.parseErrorMessage(999L)).thenReturn("parse error");
+
+        var bot = new ChatSummaryBot(
+                "token",
+                mock(MessageService.class),
+                mock(GeminiSummaryService.class),
+                mock(ChatConfigService.class),
+                adminNotifications,
+                mock(AdService.class),
+                yearService,
+                telegramClient,
+                Runnable::run
+        );
+
+        var doc = new Document();
+        doc.setFileId("bad-1");
+        doc.setFileName("bad.json");
+        doc.setFileSize(10L);
+
+        var message = new Message();
+        message.setChat(new Chat(999L, "private"));
+        message.setFrom(new User(999L, "Owner", false));
+        message.setDocument(doc);
+        message.setCaption("/yearsummary");
+
+        var update = new Update();
+        update.setMessage(message);
+
+        bot.consume(update);
+
+        var sentCaptor = ArgumentCaptor.forClass(SendMessage.class);
+        verify(telegramClient, org.mockito.Mockito.times(2)).execute(sentCaptor.capture());
+        assertThat(sentCaptor.getAllValues().get(1).getText()).isEqualTo("parse error");
+        verify(adminNotifications, org.mockito.Mockito.never())
+                .notifyOnFailure(org.mockito.ArgumentMatchers.anyLong(), any(), any(), any());
     }
 }

@@ -2,6 +2,8 @@ package com.chatsummary.bot.service;
 
 import com.chatsummary.bot.model.ChatMessage;
 import com.chatsummary.bot.model.DailySummary;
+import com.chatsummary.bot.service.TelegramExportParser.ExportMessage;
+import com.chatsummary.bot.service.TelegramExportParser.ExportSummaryData;
 import com.chatsummary.bot.util.TelegramLinks;
 import com.google.genai.Client;
 import com.google.genai.errors.ClientException;
@@ -13,10 +15,16 @@ import com.google.genai.types.GenerateContentResponse;
 import com.google.genai.types.Part;
 import com.google.genai.types.ThinkingConfig;
 
+import java.time.Month;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -30,6 +38,15 @@ public class GeminiSummaryService {
 
     private static final String EMPTY_DAILY_SUMMARY = "📭 No messages to summarize today.";
     private static final String EMPTY_MONTHLY_SUMMARY = "📭 No daily summaries found for this month.";
+    private static final String EMPTY_YEARLY_SUMMARY = "📭 No messages found for this year.";
+
+    /** Max transcript characters sent to Gemini in a single pass before switching to chunked map-reduce. */
+    static final int MAX_YEAR_DIRECT_CHARS = 280_000;
+    /** Max transcript characters per chunk during map-reduce summarization of large exports. */
+    static final int MAX_YEAR_CHUNK_CHARS = 220_000;
+
+    private static final DateTimeFormatter EXPORT_TIME_FORMATTER = DateTimeFormatter.ofPattern("MM-dd HH:mm");
+    private static final DateTimeFormatter EXPORT_DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd");
 
     private static final int HTTP_TOO_MANY_REQUESTS = 429;
     private static final int HTTP_NOT_FOUND = 404;
@@ -409,6 +426,255 @@ public class GeminiSummaryService {
         var response = generateContent(content);
         reportTokenUsage("monthly summary", summaries.getFirst().chatId(), response);
         return requireText(response, "monthly summary");
+    }
+
+    @Retryable(
+            retryFor = {ServerException.class, GeminiEmptyResponseException.class},
+            maxAttemptsExpression = "${gemini.retry.max-attempts:5}",
+            backoff = @Backoff(
+                    delayExpression = "${gemini.retry.delay:10000}",
+                    multiplierExpression = "${gemini.retry.multiplier:2}",
+                    maxDelayExpression = "${gemini.retry.max-delay:60000}"
+            )
+    )
+    public String summarizeYearExport(long chatId, ExportSummaryData data, String language) {
+        if (data == null || data.totalMessages() == 0) {
+            return EMPTY_YEARLY_SUMMARY;
+        }
+
+        var statsBlock = formatYearStats(data);
+        var formattedTranscript = formatExportMessages(data.textMessages());
+
+        if (formattedTranscript.length() <= MAX_YEAR_DIRECT_CHARS) {
+            var prompt = buildFinalYearPrompt(data.year(), language, statsBlock,
+                    "--- Full Year Chat Transcript ---\n"
+                            + (formattedTranscript.isEmpty() ? "(no text messages — media/stickers only)" : formattedTranscript)
+                            + "\n--- End of Transcript ---");
+            var response = generateContent(Content.builder().parts(List.of(Part.fromText(prompt))).build());
+            reportTokenUsage("yearly export summary", chatId, response);
+            return requireText(response, "yearly export summary");
+        }
+
+        var chunks = buildYearChunks(data.year(), data.textMessages(), MAX_YEAR_CHUNK_CHARS);
+        log.info("Year export for chat {} ({} chars) split into {} period chunks for map-reduce",
+                chatId, formattedTranscript.length(), chunks.size());
+
+        var periodDigests = new StringBuilder();
+        for (int i = 0; i < chunks.size(); i++) {
+            var chunk = chunks.get(i);
+            var chunkPrompt = buildPeriodChunkPrompt(data.year(), chunk.label(), language, chunk.transcript());
+            var chunkResponse = generateContent(Content.builder().parts(List.of(Part.fromText(chunkPrompt))).build());
+            reportTokenUsage("yearly export chunk %d/%d (%s)".formatted(i + 1, chunks.size(), chunk.label()),
+                    chatId, chunkResponse);
+            var digest = requireText(chunkResponse, "yearly export chunk " + chunk.label());
+            periodDigests.append("--- Period Digest [").append(chunk.label()).append("] ---\n")
+                    .append(digest).append("\n\n");
+        }
+
+        var finalPrompt = buildFinalYearPrompt(data.year(), language, statsBlock,
+                "--- Period Digests Across the Year ---\n" + periodDigests + "--- End of Period Digests ---");
+        var finalResponse = generateContent(Content.builder().parts(List.of(Part.fromText(finalPrompt))).build());
+        reportTokenUsage("yearly export summary (final)", chatId, finalResponse);
+        return requireText(finalResponse, "yearly export summary (final)");
+    }
+
+    static String formatYearStats(ExportSummaryData data) {
+        var sb = new StringBuilder();
+        sb.append("=== Verified Year Statistics (").append(data.year()).append(") ===\n");
+        if (data.chatName() != null && !data.chatName().isBlank()) {
+            sb.append("Chat: ").append(data.chatName()).append('\n');
+        }
+        sb.append("Total messages: ").append(data.totalMessages()).append('\n');
+        sb.append("Unique active participants: ").append(data.uniqueSenders()).append('\n');
+
+        if (!data.messagesByMonth().isEmpty()) {
+            var byMonth = new ArrayList<String>();
+            for (var month : Month.values()) {
+                var count = data.messagesByMonth().get(month);
+                if (count != null && count > 0) {
+                    var monthLabel = month.name().substring(0, 1)
+                            + month.name().substring(1, 3).toLowerCase(Locale.ROOT);
+                    byMonth.add(monthLabel + ": " + count);
+                }
+            }
+            sb.append("Messages by month: ").append(String.join(", ", byMonth)).append('\n');
+        }
+
+        if (data.busiestDay() != null) {
+            sb.append("Busiest day: ").append(EXPORT_DATE_FORMATTER.format(data.busiestDay()))
+                    .append(" (").append(data.busiestDayCount()).append(" messages)\n");
+        }
+        if (data.peakHourCount() > 0) {
+            sb.append("Peak activity hour: %02d:00 (%d messages)\n".formatted(data.peakHour(), data.peakHourCount()));
+        }
+        sb.append("Media breakdown: ")
+                .append(data.photoCount()).append(" photos, ")
+                .append(data.voiceCount()).append(" voice messages, ")
+                .append(data.videoNoteCount()).append(" video notes, ")
+                .append(data.stickerCount()).append(" stickers\n");
+
+        if (!data.topSenders().isEmpty()) {
+            sb.append("Top participants by message count:\n");
+            for (int i = 0; i < data.topSenders().size(); i++) {
+                var sender = data.topSenders().get(i);
+                sb.append(i + 1).append(". ").append(sender.name()).append(" — ")
+                        .append(sender.count()).append(" messages\n");
+            }
+        }
+
+        if (!data.topReactedMessages().isEmpty()) {
+            sb.append("Most reacted messages of the year:\n");
+            for (var msg : data.topReactedMessages()) {
+                sb.append("- [").append(EXPORT_DATE_FORMATTER.format(msg.dateTime())).append("] ")
+                        .append(msg.sender()).append(" (").append(msg.reactionCount()).append(" reactions): ")
+                        .append(msg.text()).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    static String formatExportMessages(List<ExportMessage> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return "";
+        }
+        var sb = new StringBuilder();
+        for (var msg : messages) {
+            sb.append('[').append(EXPORT_TIME_FORMATTER.format(msg.dateTime())).append("] ")
+                    .append(msg.sender()).append(": ").append(msg.text()).append('\n');
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Groups messages by month, evenly samples any single month that exceeds {@code maxChunkChars}
+     * (keeping reacted messages), and packs adjacent months into chunks up to {@code maxChunkChars}
+     * so we minimize Gemini calls while covering the entire year.
+     */
+    static List<YearPeriodChunk> buildYearChunks(int year, List<ExportMessage> messages, int maxChunkChars) {
+        var byMonth = new EnumMap<Month, List<ExportMessage>>(Month.class);
+        for (var msg : messages) {
+            byMonth.computeIfAbsent(msg.dateTime().getMonth(), ignored -> new ArrayList<>()).add(msg);
+        }
+
+        var chunks = new ArrayList<YearPeriodChunk>();
+        var currentText = new StringBuilder();
+        Month startMonth = null;
+        Month endMonth = null;
+
+        for (var month : Month.values()) {
+            var monthMessages = byMonth.get(month);
+            if (monthMessages == null || monthMessages.isEmpty()) {
+                continue;
+            }
+            var monthText = formatMonthBounded(monthMessages, maxChunkChars);
+            if (currentText.length() > 0 && currentText.length() + monthText.length() > maxChunkChars) {
+                chunks.add(new YearPeriodChunk(formatPeriodLabel(year, startMonth, endMonth), currentText.toString()));
+                currentText.setLength(0);
+                startMonth = null;
+            }
+            if (startMonth == null) {
+                startMonth = month;
+            }
+            endMonth = month;
+            currentText.append(monthText);
+        }
+
+        if (currentText.length() > 0 && startMonth != null) {
+            chunks.add(new YearPeriodChunk(formatPeriodLabel(year, startMonth, endMonth), currentText.toString()));
+        }
+        return chunks;
+    }
+
+    private static String formatMonthBounded(List<ExportMessage> monthMessages, int maxChars) {
+        var full = formatExportMessages(monthMessages);
+        if (full.length() <= maxChars) {
+            return full;
+        }
+
+        // Always keep the most-reacted messages of the month, then evenly sample the rest.
+        var prioritized = new LinkedHashSet<ExportMessage>();
+        monthMessages.stream()
+                .filter(msg -> msg.reactionCount() > 0)
+                .sorted(Comparator.comparingInt(ExportMessage::reactionCount).reversed())
+                .limit(25)
+                .forEach(prioritized::add);
+
+        double ratio = (double) maxChars / full.length();
+        int targetCount = Math.max(1, (int) Math.floor(monthMessages.size() * ratio * 0.9));
+        double step = (double) monthMessages.size() / targetCount;
+        for (int i = 0; i < targetCount; i++) {
+            int idx = Math.min(monthMessages.size() - 1, (int) Math.floor(i * step));
+            prioritized.add(monthMessages.get(idx));
+        }
+
+        var selected = new ArrayList<>(prioritized);
+        selected.sort(Comparator.comparing(ExportMessage::dateTime));
+
+        var sb = new StringBuilder();
+        for (var msg : selected) {
+            var line = "[" + EXPORT_TIME_FORMATTER.format(msg.dateTime()) + "] "
+                    + msg.sender() + ": " + msg.text() + '\n';
+            if (sb.length() + line.length() > maxChars) {
+                break;
+            }
+            sb.append(line);
+        }
+        return sb.toString();
+    }
+
+    private static String formatPeriodLabel(int year, Month start, Month end) {
+        if (start == end) {
+            return "%d-%02d".formatted(year, start.getValue());
+        }
+        return "%d-%02d..%02d".formatted(year, start.getValue(), end.getValue());
+    }
+
+    private static String buildPeriodChunkPrompt(int year, String periodLabel, String language, String transcript) {
+        return """
+                You are extracting highlights from a group chat export for period %s (part of %d Year in Review).
+                Write your notes in the primary language of the chat transcript, preferring %s when ambiguous.
+
+                Extract concisely:
+                1. Major events, milestones, trips, launches, or big news discussed in this period (with approximate dates)
+                2. Memorable moments, funny episodes, inside jokes, or standout quotes (attributed to exact participant names)
+                3. Ongoing themes, hobbies, projects, or debates
+                4. Notable participant contributions
+
+                Keep it factual and grounded strictly in the transcript (do not invent anything). Plain text with concise bullets.
+
+                --- Transcript (%s) ---
+                %s
+                --- End of Transcript ---
+                """.formatted(periodLabel, year, language, periodLabel, transcript);
+    }
+
+    private static String buildFinalYearPrompt(int year, String language, String statsBlock, String contentBlock) {
+        return """
+                You are creating a warm, entertaining, celebratory "%d Year in Review" digest for a Telegram group chat!
+                Write the entire Year in Review in the primary language of the chat content below, preferring %s when ambiguous.
+
+                Create a memorable, well-structured Year in Review that includes:
+                1. A festive opening capturing the vibe of the chat in %d
+                2. Key numbers & highlights from the year — use ONLY the exact verified statistics provided below (never invent or alter numbers)
+                3. Main events, milestones, and unforgettable moments of %d (chronologically or grouped by theme, referencing months/dates where helpful)
+                4. Recurring topics, ongoing projects, inside jokes, and standout quotes/most-reacted moments
+                5. Fun, friendly "Awards / Nominations of %d" for notable participants — strictly grounded in what they actually said or did in the chat
+                6. A warm closing toast and wishes for %d
+
+                Formatting rules for Telegram HTML:
+                - Use emojis generously for section headers, awards, and readability.
+                - Allowed HTML tags ONLY: <b>, <i>, <u>, <s>, <a>.
+                - Keep HTML tags properly closed on the same line so message splitting never breaks markup.
+                - Keep it engaging and punchy (around 2500-3800 characters so it reads nicely in Telegram).
+
+                Negative prompt: NO markdown (no **, *, #, ```, or - markdown tables), NO <br> or <p> tags, NO fabricated events or statistics.
+
+                %s
+                %s
+                """.formatted(year, language, year, year, year, year + 1, statsBlock, contentBlock);
+    }
+
+    record YearPeriodChunk(String label, String transcript) {
     }
 
 }

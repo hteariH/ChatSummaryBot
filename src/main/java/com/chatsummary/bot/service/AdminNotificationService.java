@@ -30,6 +30,10 @@ public class AdminNotificationService {
         this.chatSummaryBot = chatSummaryBot;
     }
 
+    public boolean isAdminChat(long chatId) {
+        return chatId == adminChatId;
+    }
+
     public void notifyNewChat(long chatId, String chatTitle, String chatType, String addedBy) {
         var message = """
                 🆕 *Бот добавлен в новый чат!*

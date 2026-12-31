@@ -6,6 +6,7 @@ import com.chatsummary.bot.service.ChatConfigService;
 import com.chatsummary.bot.service.GeminiSummaryService;
 import com.chatsummary.bot.service.GeneralLLMService;
 import com.chatsummary.bot.service.MessageService;
+import com.chatsummary.bot.service.YearExportSummaryService;
 
 import java.time.Instant;
 import java.time.LocalDate;
@@ -14,7 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
 import lombok.Getter;
@@ -32,6 +33,7 @@ import org.telegram.telegrambots.meta.api.methods.groupadministration.GetChat;
 import org.telegram.telegrambots.meta.api.methods.groupadministration.GetChatMember;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
+import org.telegram.telegrambots.meta.api.objects.Document;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.User;
 
@@ -58,6 +60,8 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
             "upgraded to a supergroup");
     private static final Set<String> ADMIN_COMMANDS = Set.of(
             "/summary",
+            "/yearsummary",
+            "/yearly",
             "/setcron",
             "/sethour",
             "/settime",
@@ -74,8 +78,9 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
     private final ChatConfigService chatConfigService;
     private final AdminNotificationService adminNotificationService;
     private final AdService adService;
+    private final YearExportSummaryService yearExportSummaryService;
     private final OkHttpTelegramClient telegramClient;
-    private final ExecutorService llmExecutor = Executors.newSingleThreadExecutor();
+    private final Executor llmExecutor;
 
     @Autowired
     private GeneralLLMService llmService;
@@ -87,9 +92,21 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
             GeminiSummaryService geminiSummaryService,
             ChatConfigService chatConfigService,
             AdminNotificationService adminNotificationService,
+            AdService adService,
+            YearExportSummaryService yearExportSummaryService) {
+        this(botToken, messageService, geminiSummaryService, chatConfigService, adminNotificationService, adService,
+                yearExportSummaryService, new OkHttpTelegramClient(botToken), Executors.newSingleThreadExecutor());
+    }
+
+    ChatSummaryBot(
+            String botToken,
+            MessageService messageService,
+            GeminiSummaryService geminiSummaryService,
+            ChatConfigService chatConfigService,
+            AdminNotificationService adminNotificationService,
             AdService adService) {
         this(botToken, messageService, geminiSummaryService, chatConfigService, adminNotificationService, adService,
-                new OkHttpTelegramClient(botToken));
+                null, new OkHttpTelegramClient(botToken), Runnable::run);
     }
 
     ChatSummaryBot(
@@ -100,13 +117,29 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
             AdminNotificationService adminNotificationService,
             AdService adService,
             OkHttpTelegramClient telegramClient) {
+        this(botToken, messageService, geminiSummaryService, chatConfigService, adminNotificationService, adService,
+                null, telegramClient, Runnable::run);
+    }
+
+    ChatSummaryBot(
+            String botToken,
+            MessageService messageService,
+            GeminiSummaryService geminiSummaryService,
+            ChatConfigService chatConfigService,
+            AdminNotificationService adminNotificationService,
+            AdService adService,
+            YearExportSummaryService yearExportSummaryService,
+            OkHttpTelegramClient telegramClient,
+            Executor llmExecutor) {
         this.botToken = botToken;
         this.messageService = messageService;
         this.geminiSummaryService = geminiSummaryService;
         this.chatConfigService = chatConfigService;
         this.adminNotificationService = adminNotificationService;
         this.adService = adService;
+        this.yearExportSummaryService = yearExportSummaryService;
         this.telegramClient = telegramClient;
+        this.llmExecutor = llmExecutor;
     }
 
     @Override
@@ -179,13 +212,26 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
             return;
         }
 
+        if (message.hasDocument()) {
+            var caption = message.getCaption();
+            if (caption != null && caption.trim().startsWith("/") && message.getFrom() != null) {
+                handleCommand(chatId, message.getFrom().getId(), caption.trim(), message.getDocument());
+            }
+            return;
+        }
+
         if (!message.hasText()) {
             return;
         }
 
         var text = message.getText();
         if (text.startsWith("/")) {
-            handleCommand(chatId, message.getFrom().getId(), text);
+            if (message.getFrom() != null) {
+                var repliedDocument = message.getReplyToMessage() != null && message.getReplyToMessage().hasDocument()
+                        ? message.getReplyToMessage().getDocument()
+                        : null;
+                handleCommand(chatId, message.getFrom().getId(), text, repliedDocument);
+            }
         } else {
             var config = chatConfigService.getChatConfig(chatId);
             if (config.isEnabled()) {
@@ -258,7 +304,7 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
         return false;
     }
 
-    private boolean handleCommand(long chatId, long userId, String text) {
+    private boolean handleCommand(long chatId, long userId, String text, Document document) {
         var command = commandOf(text);
         if (!ADMIN_COMMANDS.contains(command)) {
             return false;
@@ -270,6 +316,7 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
 
         switch (command) {
             case "/summary" -> handleSummaryCommand(chatId);
+            case "/yearsummary", "/yearly" -> handleYearSummaryCommand(chatId, text, document);
 //            case "/sethour", "/settime" -> handleSetHourCommand(chatId, text);
 //            case "/setcron" -> handleSetCronCommand(chatId, text);
             case "/enable", "/disable" -> {
@@ -290,12 +337,60 @@ public class ChatSummaryBot implements SpringLongPollingBot, LongPollingSingleTh
         return true;
     }
 
+    private void handleYearSummaryCommand(long chatId, String text, Document document) {
+        if (yearExportSummaryService == null) {
+            log.warn("YearExportSummaryService is not configured");
+            return;
+        }
+
+        Integer requestedYear;
+        try {
+            requestedYear = yearExportSummaryService.parseYearArgument(text);
+        } catch (IllegalArgumentException exception) {
+            sendMessage(chatId, yearExportSummaryService.invalidYearMessage(chatId));
+            return;
+        }
+
+        if (document == null) {
+            sendMessage(chatId, yearExportSummaryService.usageInstructions(chatId));
+            return;
+        }
+
+        var validationError = yearExportSummaryService.validateDocument(
+                chatId, document.getFileName(), document.getFileSize());
+        if (validationError != null) {
+            sendMessage(chatId, validationError);
+            return;
+        }
+
+        sendMessage(chatId, yearExportSummaryService.processingMessage(chatId, requestedYear));
+
+        var fileId = document.getFileId();
+        var fileName = document.getFileName();
+        var fileSize = document.getFileSize();
+        llmExecutor.execute(() -> {
+            try {
+                var result = yearExportSummaryService.generateFromExport(
+                        chatId, fileId, fileName, fileSize, requestedYear);
+                sendMessage(chatId, result);
+            } catch (IllegalArgumentException exception) {
+                log.warn("Invalid Telegram export uploaded in chat {}: {}", chatId, exception.getMessage());
+                sendMessage(chatId, yearExportSummaryService.parseErrorMessage(chatId));
+            } catch (Exception exception) {
+                log.error("Error handling /yearsummary command for chat {}", chatId, exception);
+                sendMessage(chatId, yearExportSummaryService.failureMessage(chatId));
+                adminNotificationService.notifyOnFailure(
+                        chatId, getChatTitle(chatId), "Year Summary Export (/yearsummary)", exception);
+            }
+        });
+    }
+
     private void handleTestLink(long chatId, String text) {
         sendMessage(chatId, "[\\(link\\)](https://t.me/c/1605482413/704539)");
     }
 
     private boolean requireAdmin(long chatId, long userId) {
-        if (isUserAdmin(chatId, userId)) {
+        if (adminNotificationService.isAdminChat(chatId) || isUserAdmin(chatId, userId)) {
             return true;
         }
 
